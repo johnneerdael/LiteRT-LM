@@ -66,6 +66,7 @@
 #include "runtime/util/file_util.h"
 #include "runtime/util/litert_lm_loader.h"
 #include "runtime/util/litert_util.h"
+#include "runtime/util/local_ai_decode_trace.h"
 #include "runtime/util/logging.h"
 
 // For Windows, __declspec( dllexport ) is required to export function in .dll.
@@ -473,6 +474,14 @@ nlohmann::ordered_json GetExtraContextJson(JNIEnv* env,
   }
   env->ReleaseStringUTFChars(extra_context_json_string, extra_context_chars);
   return extra_context_json;
+}
+
+// Diagnostics must not change the accepted types of caller extra-context keys.
+std::string GetLocalAiTraceId(const nlohmann::ordered_json& context) {
+  if (!litert::lm::LocalAiTraceFlag("log.tag.LocalAiVisionNative") ||
+      !context.is_object()) return {};
+  const auto id = context.find("local_ai_trace_id");
+  return id != context.end() && id->is_string() ? id->get<std::string>() : std::string();
 }
 
 std::optional<int> GetOptionalInt(JNIEnv* env, jobject integer_obj) {
@@ -1076,8 +1085,24 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateSession)(
     JNIEnv* env, jclass thiz, jlong engine_pointer, jobject sampler_config_obj,
     jstring lora_path_str, jstring audio_lora_path_str,
     jobject enable_speculative_decoding, jobject speculative_decoding_mode,
-    jobject speculative_lenience) {
+    jobject speculative_lenience, jobject max_output_tokens,
+    jobject apply_prompt_template) {
   auto session_config = SessionConfig::CreateDefault();
+  if (max_output_tokens != nullptr) {
+    jclass integer_class = env->FindClass("java/lang/Integer");
+    jmethodID int_value = env->GetMethodID(integer_class, "intValue", "()I");
+    session_config.SetMaxOutputTokens(
+        env->CallIntMethod(max_output_tokens, int_value));
+    env->DeleteLocalRef(integer_class);
+  }
+  if (apply_prompt_template != nullptr) {
+    jclass boolean_class = env->FindClass("java/lang/Boolean");
+    jmethodID boolean_value =
+        env->GetMethodID(boolean_class, "booleanValue", "()Z");
+    session_config.SetApplyPromptTemplateInSession(
+        env->CallBooleanMethod(apply_prompt_template, boolean_value));
+    env->DeleteLocalRef(boolean_class);
+  }
   if (!ApplyOptionalSpeculativeDecodingMode(env, speculative_decoding_mode,
                                             enable_speculative_decoding,
                                             session_config)) {
@@ -1193,6 +1218,19 @@ JNI_METHOD(nativeRunDecode)(JNIEnv* env, jclass thiz, jlong session_pointer) {
   }
 
   return NewStringStandardUTF(env, responses->GetTexts()[0]);
+}
+
+LITERTLM_JNIEXPORT jint JNICALL JNI_METHOD(nativeSessionGetCurrentStep)(
+    JNIEnv* env, jclass thiz, jlong session_pointer) {
+  Engine::Session* session =
+      reinterpret_cast<Engine::Session*>(session_pointer);
+  auto step = session->GetCurrentStep();
+  if (!step.ok()) {
+    ThrowLiteRtLmJniException(
+        env, "Failed to get the current step: " + step.status().ToString());
+    return -1;
+  }
+  return *step;
 }
 
 LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeGenerateContent)(
@@ -1533,6 +1571,7 @@ LITERTLM_JNIEXPORT jlong JNICALL JNI_METHOD(nativeCreateConversation)(
 
 LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeDeleteConversation)(
     JNIEnv* env, jclass thiz, jlong conversation_pointer) {
+  litert::lm::LocalAiTrace("event=jni_conversation_delete");
   delete reinterpret_cast<Conversation*>(conversation_pointer);
 }
 
@@ -1656,6 +1695,9 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
     return;
   }
 
+  const std::string local_trace_id = GetLocalAiTraceId(extra_context);
+  litert::lm::LocalAiTraceSetId(local_trace_id);
+  litert::lm::LocalAiTrace("event=jni_send_async");
   auto terminal_reached = std::make_shared<bool>(false);
 
   absl::AnyInvocable<void(absl::StatusOr<Message>)> callback_fn =
@@ -1683,18 +1725,23 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
         if (message.ok()) {
           if (message->empty()) {
             // Null/empty message indicates completion.
+            litert::lm::LocalAiTrace("event=jni_callback_done");
+            litert::lm::LocalAiTraceSetId("");
             env->CallVoidMethod(callback_global, on_complete_mid);
             on_done_fn();
           } else {
             std::string message_str = message->dump();
+            litert::lm::LocalAiTraceText("jni_callback_message", message_str);
             jstring message_jstr = NewStringStandardUTF(env, message_str);
             env->CallVoidMethod(callback_global, on_message_mid, message_jstr);
             env->DeleteLocalRef(message_jstr);
           }
         } else {
+          litert::lm::LocalAiTrace(absl::StrCat("event=jni_callback_error status=", static_cast<int>(message.status().code())));
           ABSL_LOG(WARNING) << "Receive callback OnError: " << message.status();
           jstring err_message =
               NewStringStandardUTF(env, message.status().message().data());
+          litert::lm::LocalAiTraceSetId("");
           env->CallVoidMethod(callback_global, on_error_mid,
                               (jint)message.status().code(), err_message);
           env->DeleteLocalRef(err_message);
@@ -1710,6 +1757,8 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeSendMessageAsync)(
       json_message, std::move(callback_fn), std::move(optional_args));
 
   if (!status.ok()) {
+    litert::lm::LocalAiTrace(absl::StrCat("event=jni_send_failed status=", static_cast<int>(status.code())));
+    litert::lm::LocalAiTraceSetId("");
     ThrowLiteRtLmJniException(
         env, "Failed to start nativeSendMessageAsync: " + status.ToString());
   }
@@ -1794,14 +1843,21 @@ LITERTLM_JNIEXPORT jstring JNICALL JNI_METHOD(nativeSendMessage)(
   }
   optional_args.tool_choice = *std::move(tool_choice);
 
+  litert::lm::LocalAiTraceSetId(GetLocalAiTraceId(extra_context));
+  litert::lm::LocalAiTrace("event=jni_send_sync");
   auto response =
       conversation->SendMessage(json_message, std::move(optional_args));
   if (!response.ok()) {
+    litert::lm::LocalAiTrace(absl::StrCat("event=jni_sync_error status=", static_cast<int>(response.status().code())));
+    litert::lm::LocalAiTraceSetId("");
     ThrowLiteRtLmJniException(env, "Failed to call nativeSendMessage: " +
                                        response.status().ToString());
     return nullptr;
   }
 
+  litert::lm::LocalAiTraceText("jni_sync_response", response->dump());
+  litert::lm::LocalAiTrace("event=jni_sync_done");
+  litert::lm::LocalAiTraceSetId("");
   return NewStringStandardUTF(env, response->dump());
 }
 
@@ -1809,6 +1865,7 @@ LITERTLM_JNIEXPORT void JNICALL JNI_METHOD(nativeConversationCancelProcess)(
     JNIEnv* env, jclass thiz, jlong conversation_pointer) {
   Conversation* conversation =
       reinterpret_cast<Conversation*>(conversation_pointer);
+  litert::lm::LocalAiTrace("event=jni_cancel_requested");
   conversation->CancelProcess();
 }
 

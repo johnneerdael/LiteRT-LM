@@ -786,3 +786,10 @@ cc_test(
         "//runtime/proto:litert_lm_metrics_cc_proto",
     ],
 )
+
+cc_library(
+    name = "local_ai_decode_trace",
+    hdrs = ["local_ai_decode_trace.h"],
+    deps = ["@com_google_absl//absl/strings"],
+    linkopts = select({"@platforms//os:android": ["-llog"], "//conditions:default": []}),
+)

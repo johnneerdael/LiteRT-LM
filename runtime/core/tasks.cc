@@ -62,6 +62,7 @@
 #include "runtime/executor/llm_litert_verifier.h"
 #include "runtime/executor/speculative_decoding_mode.h"
 #include "runtime/util/convert_tensor_buffer.h"
+#include "runtime/util/local_ai_decode_trace.h"
 #include "runtime/util/status_macros.h"  //NOLINT
 #include "support/tokenizer/buffered_streaming_detokenizer.h"
 #include "tflite/types/half.h"  // from @litert
@@ -395,6 +396,13 @@ class DecodeOneStep {
         step_tokens.push_back({token_ids[batch][step]});
       }
 
+      last_generated_token_id_ = token_ids[0][step];
+      if (LocalAiTraceFlag("log.tag.LocalAiVisionNative") &&
+          LocalAiTraceFlag("log.tag.LocalAiVisionText")) {
+        for (int batch = 0; batch < num_output_candidates_; ++batch)
+          LocalAiTrace(absl::StrCat("event=generated_token candidate=", batch,
+                                   " id=", token_ids[batch][step]));
+      }
       ABSL_ASSIGN_OR_RETURN(auto tokens_to_feed,
                             stop_token_filter_.ProcessStep(step_tokens));
 
@@ -418,6 +426,7 @@ class DecodeOneStep {
       is_first_step_ = false;
       ABSL_ASSIGN_OR_RETURN(bool all_done, stop_token_detector_.AllDone());
       if (all_done) {
+        LocalAiTrace("event=stop_token_detector all_done=true");
         // A multi-token step (e.g. a speculative decoding round) can emit
         // tokens after the one that completes the stop sequence. Roll back
         // only those, so that the executor ends up as after single-token
@@ -448,6 +457,8 @@ class DecodeOneStep {
     }
     return released_texts;
   }
+
+  int GetLastGeneratedTokenId() const { return last_generated_token_id_; }
 
   absl::Span<float> GetScores() { return scores_span_; }
 
@@ -606,6 +617,7 @@ class DecodeOneStep {
   std::vector<std::string> result_text_;
   std::vector<std::vector<int>> result_token_ids_;
 
+  int last_generated_token_id_ = -1;
   bool is_first_step_ = true;
   const std::atomic<bool>* cancelled_ = nullptr;
   SpeculativeDecodingConfig speculative_decoding_config_;
@@ -857,8 +869,11 @@ absl::StatusOr<Responses> Decode(
           std::move(no_repeat_ngram_config), std::move(suppress_tokens_config),
           constraint, cancelled, speculative_decoding_config,
           std::vector<int>(draft_token_ids.begin(), draft_token_ids.end())));
+  LocalAiTrace(absl::StrCat("event=decode_begin output_budget=", max_output_tokens,
+      " context_budget=", max_num_tokens, " benchmark_budget=", benchmark_decode_token_count));
   while (true) {
     if (cancelled != nullptr && cancelled->load()) {
+      LocalAiTrace(absl::StrCat("event=decode_close reason=CANCELLED final_token_id=", run_one_step->GetLastGeneratedTokenId()));
       if (benchmark_info.has_value()) {
         ABSL_ASSIGN_OR_RETURN(int current_step, executor.GetCurrentStep());
         int num_decode_steps = current_step - executor_step_before_decode;
@@ -896,6 +911,7 @@ absl::StatusOr<Responses> Decode(
     absl::StatusOr<bool> all_done =
         run_one_step->Run(std::move(decoded_ids_to_use), max_tokens_this_step);
     if (!all_done.ok()) {
+      LocalAiTrace(absl::StrCat("event=decode_close reason=STEP_ERROR final_token_id=", run_one_step->GetLastGeneratedTokenId(), " status=", static_cast<int>(all_done.status().code())));
       return all_done.status();
     }
     std::vector<std::string> step_texts;
@@ -909,6 +925,7 @@ absl::StatusOr<Responses> Decode(
     bool any_updates = false;
     for (int j = 0; j < num_output_candidates; ++j) {
       std::string output_text = run_one_step->GetResultText()[j];
+      LocalAiTraceText("raw_step", output_text);
       if (output_text.empty()) {
         // No output text for this candidate - could be due to
         // 1. early stopping.
@@ -945,6 +962,13 @@ absl::StatusOr<Responses> Decode(
     int num_decode_steps = current_step - executor_step_before_decode;
     if (ShouldStop(*all_done, benchmark_decode_token_count, num_decode_steps,
                    current_step, max_num_tokens, max_output_tokens)) {
+      const char* reason = (*all_done && benchmark_decode_token_count == 0) ? "MODEL_STOP_TOKEN" :
+          (benchmark_decode_token_count > 0 && num_decode_steps >= benchmark_decode_token_count) ? "BENCHMARK_BUDGET" :
+          current_step >= max_num_tokens ? "CONTEXT_BUDGET" : "OUTPUT_BUDGET";
+      LocalAiTrace(absl::StrCat("event=decode_close reason=", reason,
+          " final_token_id=", run_one_step->GetLastGeneratedTokenId(),
+          " decoded=", num_decode_steps, " current_step=", current_step,
+          " stop_detected=", *all_done));
       break;
     }
   }
@@ -952,6 +976,7 @@ absl::StatusOr<Responses> Decode(
   {
     ABSL_ASSIGN_OR_RETURN(std::vector<std::string> flushed_texts,
                           run_one_step->Flush());
+    for (const auto& flushed : flushed_texts) LocalAiTraceText("raw_flush", flushed);
 
     if (is_streaming) {
       bool any_updates = false;

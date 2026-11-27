@@ -26,6 +26,7 @@ cc_binary(
     srcs = ["litertlm.cc"],
     linkshared = 1,
     deps = [
+        "//runtime/util:local_ai_decode_trace",
         ":jni_utils",
         "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/container:flat_hash_map",
