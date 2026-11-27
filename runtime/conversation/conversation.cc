@@ -580,7 +580,11 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
              std::holds_alternative<JsonPreface>(preface_)) {
     // Create a constraint from the tools defined in the preface, if any.
     const nlohmann::ordered_json& tools = std::get<JsonPreface>(preface_).tools;
-    if (!tools.is_null() && tool_choice.has_value()) {
+    // Kotlin can serialize a tool-free preface as an empty array. Creating
+    // a tool constraint for that array can mask ordinary text and force a
+    // tool-boundary stop. Explicit response constraints are handled above.
+    const bool has_tools = !tools.is_null() && !tools.empty();
+    if (has_tools && tool_choice.has_value()) {
       // The tool choice only applies to this message, so its constraint doesn't
       // replace the default one.
       auto constraint = model_data_processor_->CreateConstraint(
@@ -593,7 +597,7 @@ absl::StatusOr<DecodeConfig> Conversation::CreateDecodeConfig(
       if (!absl::IsUnimplemented(constraint.status())) {
         return constraint.status();
       }
-    } else if (!tools.is_null() && constraint_ == nullptr) {
+    } else if (has_tools && constraint_ == nullptr) {
       auto constraint = model_data_processor_->CreateConstraint(tools);
       if (constraint.ok()) {
         constraint_ = std::move(constraint.value());
